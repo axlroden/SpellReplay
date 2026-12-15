@@ -3,6 +3,13 @@
 local unpack = _G.unpack or table.unpack
 local abs = _G.abs or math.abs
 local strfind = _G.strfind or string.find
+local select = select
+local type = type
+local GetTime = GetTime
+local UnitGUID = UnitGUID
+local UnitCastingInfo = UnitCastingInfo
+local UnitChannelInfo = UnitChannelInfo
+local CombatLogGetCurrentEventInfo = _G.CombatLogGetCurrentEventInfo
 
 -- Classic Era / early TBC compat: GetNumGroupMembers does not exist on 1.x/2.x clients.
 -- Fall back to the old GetNumPartyMembers + GetNumRaidMembers pair.
@@ -45,6 +52,144 @@ local ReplayBackground = ReplayFrame:CreateTexture(nil, "BACKGROUND")
 ReplayBackground:SetAllPoints()
 ReplayBackground:SetColorTexture(0, 0, 0, 0.15)
 ReplayFrame.ReplayBackground = ReplayBackground
+
+-- spellTable[i + 1] and timestampTable[i + 1] are the spell and time shown by replayTexture[i] and its labels.
+-- spellTableMax counts the entries: a spell name can be nil, and table.maxn walks every key on each call.
+local replayTexture = {}
+local replayRank = {}
+local replayDamage = {}
+local replayFont = {}
+local replayFailTexture = {}
+local replayUpperTexture = {}
+local replayUpperFailTexture = {}
+local spellTable = {}
+local timestampTable = {}
+local spellTableMax = 0
+-- No icon is live below this index, so a search for an icon stops here instead of walking the whole history.
+local oldestIcon = 0
+
+-- Scrolls the icons. It is hidden while no icon is live, which stops its OnUpdate.
+local ReplayUpdateFrame = CreateFrame("Frame")
+
+-- The client never frees a texture or font string, so a new one per cast would pile up on ReplayFrame for
+-- the whole session. Released ones are reset to the state Create* returns them in and reused.
+local artworkTextures, overlayTextures, labelFontStrings = {}, {}, {}
+
+local function AcquireTexture(pool, layer)
+	local n = #pool
+	if n == 0 then
+		return ReplayFrame:CreateTexture(nil, layer)
+	end
+	local texture = pool[n]
+	pool[n] = nil
+	texture:Show()
+	return texture
+end
+
+local function ReleaseTexture(pool, texture)
+	texture:Hide()
+	texture:ClearAllPoints()
+	texture:SetTexture(nil)
+	texture:SetTexCoord(0, 1, 0, 1)
+	texture:SetAlpha(1)
+	pool[#pool + 1] = texture
+end
+
+local function AcquireFontString()
+	local n = #labelFontStrings
+	if n == 0 then
+		return ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+	end
+	local fontString = labelFontStrings[n]
+	labelFontStrings[n] = nil
+	fontString:Show()
+	return fontString
+end
+
+local function ReleaseFontString(fontString)
+	fontString:Hide()
+	fontString:ClearAllPoints()
+	fontString:SetText("")
+	fontString:SetFontObject(GameFontNormal)
+	fontString:SetAlpha(1)
+	labelFontStrings[#labelFontStrings + 1] = fontString
+end
+
+-- i is the replayTexture index the result is stored at; oldestIcon must not lie above a live icon.
+local function NewIconTexture(i)
+	if i < oldestIcon then
+		oldestIcon = i
+	end
+	ReplayUpdateFrame:Show()
+	return AcquireTexture(artworkTextures, "ARTWORK")
+end
+
+local function NewArtworkTexture()
+	return AcquireTexture(artworkTextures, "ARTWORK")
+end
+
+local function NewOverlayTexture()
+	return AcquireTexture(overlayTextures, "OVERLAY")
+end
+
+local function NewLabel()
+	return AcquireFontString()
+end
+
+local function ClearIconSlot(i)
+	if replayRank[i] ~= nil then
+		ReleaseFontString(replayRank[i])
+		replayRank[i] = nil
+	end
+	if replayDamage[i] ~= nil then
+		ReleaseFontString(replayDamage[i])
+		replayDamage[i] = nil
+	end
+	if replayFont[i] ~= nil then
+		ReleaseFontString(replayFont[i])
+		replayFont[i] = nil
+	end
+	if replayFailTexture[i] ~= nil then
+		ReleaseTexture(overlayTextures, replayFailTexture[i])
+		replayFailTexture[i] = nil
+	end
+	if replayUpperFailTexture[i] ~= nil then
+		ReleaseTexture(overlayTextures, replayUpperFailTexture[i])
+		replayUpperFailTexture[i] = nil
+	end
+	if replayUpperTexture[i] ~= nil then
+		ReleaseTexture(artworkTextures, replayUpperTexture[i])
+		replayUpperTexture[i] = nil
+	end
+	if replayTexture[i] ~= nil then
+		ReleaseTexture(artworkTextures, replayTexture[i])
+		replayTexture[i] = nil
+	end
+end
+
+local function ResetSpellHistory()
+	spellTableMax = 0
+	oldestIcon = 0
+	for k in pairs(spellTable) do spellTable[k] = nil end
+	for k in pairs(timestampTable) do timestampTable[k] = nil end
+end
+
+-- Once the last icon has scrolled out, nothing reads the history again: a new cast is placed exactly as it
+-- would be after the old entries, and scrolling out takes over 0.5 s even at the fastest speed settings, so
+-- the newest entry is too old for the 0.5 s repeat check.
+local function ReleaseIcon(i)
+	ClearIconSlot(i)
+	if i == oldestIcon then
+		local k = i + 1
+		while k < spellTableMax and replayTexture[k] == nil do
+			k = k + 1
+		end
+		oldestIcon = k
+		if k >= spellTableMax then
+			ResetSpellHistory()
+		end
+	end
+end
 
 local spellReplaySettingsCategory
 
@@ -151,40 +296,10 @@ local function SpellReplay_ApplyCoreSettings()
 end
 
 local function SpellReplay_ClearActiveIcons()
-	for i=table.maxn(spellTable)-1,0,-1 do
-		if replayTexture[i] == nil then
-			break
-		end
-		replayTexture[i]:Hide()
-		replayTexture[i] = nil
-		if replayRank[i] ~= nil then
-			replayRank[i]:Hide()
-			replayRank[i] = nil
-		end
-		if replayDamage[i] ~= nil then
-			replayDamage[i]:Hide()
-			replayDamage[i] = nil
-		end
-		if replayFont[i] ~= nil then
-			replayFont[i]:Hide()
-			replayFont[i] = nil
-		end
-		if replayFailTexture[i] ~= nil then
-			replayFailTexture[i]:Hide()
-			replayFailTexture[i] = nil
-		end
-		if replayUpperTexture[i] ~= nil then
-			replayUpperTexture[i]:Hide()
-			replayUpperTexture[i] = nil
-		end
-		if replayUpperFailTexture[i] ~= nil then
-			replayUpperFailTexture[i]:Hide()
-			replayUpperFailTexture[i] = nil
-		end
+	for i=spellTableMax-1,oldestIcon,-1 do
+		ClearIconSlot(i)
 	end
-	spellTableMax = 0
-	for k in pairs(spellTable) do spellTable[k] = nil end
-	for k in pairs(timestampTable) do timestampTable[k] = nil end
+	ResetSpellHistory()
 end
 
 local ReplayButton = CreateFrame("Button", "ReplayButton", ReplayFrame)
@@ -206,34 +321,19 @@ ReplayButton:SetScript("OnMouseUp", function(self, button) if replaySavedSetting
 ReplayButton:SetScript("OnEnter", function() if replaySavedSettings[13] == 0 then ReplayBackground:Show() end end)
 ReplayButton:SetScript("OnLeave", function() if replaySavedSettings[13] == 0 then ReplayBackground:Hide() end end)
 
-local spellcache = setmetatable({}, {__index=function(t, v) local a = {GetSpellInfo(v)} if GetSpellInfo(v) then t[v] = a end return a end}) -- caching GetSpellInfo() outputs
+-- Caches GetSpellInfo() results. Unknown spells are not cached, since their data may load later, and share
+-- one empty result instead of a new table per lookup.
+local noSpellInfo = {}
+local spellcache = setmetatable({}, {__index=function(t, v)
+	if GetSpellInfo(v) == nil then
+		return noSpellInfo
+	end
+	local info = {GetSpellInfo(v)}
+	t[v] = info
+	return info
+end})
 local function GetSpellInfo(a)
 		return unpack(spellcache[a])
-end
-local replayTexture = {}
-local replayRank = {}
-local replayDamage = {}
-local replayFont = {}
-local replayFailTexture = {}
-local replayUpperTexture = {}
-local replayUpperFailTexture = {}
-local spellTable = {}
-local timestampTable = {}
-local spellTableMax = 0
-
-if type(table.maxn) ~= "function" then
-	function table.maxn(t)
-		if t == spellTable or t == timestampTable then
-			return spellTableMax
-		end
-		local max = 0
-		for k in pairs(t) do
-			if type(k) == "number" and k > max then
-				max = k
-			end
-		end
-		return max
-	end
 end
 
 local function SpellReplay_GetSpellSubtext(spellID)
@@ -699,38 +799,7 @@ UIDropDownMenu_Initialize(SettingsDirectionMenu, function()
 		if replaySavedSettings ~= nil and replaySavedSettings[15] ~= 1 then
 			replaySavedSettings[15] = 1
 			UIDropDownMenu_SetText(SettingsDirectionMenu, "Right")
-			for i=table.maxn(spellTable)-1,0,-1 do
-				if replayTexture[i] == nil then
-					break
-				else
-					replayTexture[i]:Hide()
-					replayTexture[i] = nil
-					if replayRank[i] ~= nil then
-						replayRank[i]:Hide()
-						replayRank[i] = nil
-					end
-					if replayDamage[i] ~= nil then
-						replayDamage[i]:Hide()
-						replayDamage[i] = nil
-					end
-					if replayFont[i] ~= nil then
-						replayFont[i]:Hide()
-						replayFont[i] = nil
-					end
-					if replayFailTexture[i] ~= nil then
-						replayFailTexture[i]:Hide()
-						replayFailTexture[i] = nil
-					end
-					if replayUpperTexture[i] ~= nil then
-						replayUpperTexture[i]:Hide()
-						replayUpperTexture[i] = nil
-					end
-					if replayUpperFailTexture[i] ~= nil then
-						replayUpperFailTexture[i]:Hide()
-						replayUpperFailTexture[i] = nil
-					end
-				end
-			end
+			SpellReplay_ClearActiveIcons()
 		end
 	end
 	UIDropDownMenu_AddButton(directionInitMenu)
@@ -746,38 +815,7 @@ UIDropDownMenu_Initialize(SettingsDirectionMenu, function()
 		if replaySavedSettings ~= nil and replaySavedSettings[15] ~= 2 then
 			replaySavedSettings[15] = 2
 			UIDropDownMenu_SetText(SettingsDirectionMenu, "Left")
-			for i=table.maxn(spellTable)-1,0,-1 do
-				if replayTexture[i] == nil then
-					break
-				else
-					replayTexture[i]:Hide()
-					replayTexture[i] = nil
-					if replayRank[i] ~= nil then
-						replayRank[i]:Hide()
-						replayRank[i] = nil
-					end
-					if replayDamage[i] ~= nil then
-						replayDamage[i]:Hide()
-						replayDamage[i] = nil
-					end
-					if replayFont[i] ~= nil then
-						replayFont[i]:Hide()
-						replayFont[i] = nil
-					end
-					if replayFailTexture[i] ~= nil then
-						replayFailTexture[i]:Hide()
-						replayFailTexture[i] = nil
-					end
-					if replayUpperTexture[i] ~= nil then
-						replayUpperTexture[i]:Hide()
-						replayUpperTexture[i] = nil
-					end
-					if replayUpperFailTexture[i] ~= nil then
-						replayUpperFailTexture[i]:Hide()
-						replayUpperFailTexture[i] = nil
-					end
-				end
-			end
+			SpellReplay_ClearActiveIcons()
 		end
 	end
 	UIDropDownMenu_AddButton(directionInitMenu)
@@ -791,7 +829,7 @@ SettingsCropTexButton:SetHeight(25)
 SettingsCropTexButton:SetScript("OnClick", function()
 	if SettingsCropTexButton:GetChecked() then
 		replaySavedSettings[16] = 1
-		for i=table.maxn(spellTable)-1,0,-1 do
+		for i=spellTableMax-1,0,-1 do
 			if replayTexture[i] ~= nil then
 				replayTexture[i]:SetTexCoord(0.06, 0.94, 0.06, 0.94)
 			else
@@ -800,7 +838,7 @@ SettingsCropTexButton:SetScript("OnClick", function()
 		end
 	else
 		replaySavedSettings[16] = 0
-		for i=table.maxn(spellTable)-1,0,-1 do
+		for i=spellTableMax-1,0,-1 do
 			if replayTexture[i] ~= nil then
 				replayTexture[i]:SetTexCoord(0, 1, 0, 1)
 			else
@@ -1721,38 +1759,7 @@ StaticPopupDialogs["REPLAYRESET_POPUP"] = {
 			ReplayFrame:SetScale(1)
 			replaySavedSettings[15] = 1
 			UIDropDownMenu_SetText(SettingsDirectionMenu, "Right")
-			for i=table.maxn(spellTable)-1,0,-1 do
-				if replayTexture[i] ~= nil then
-					replayTexture[i]:Hide()
-					replayTexture[i] = nil
-					if replayRank[i] ~= nil then
-						replayRank[i]:Hide()
-						replayRank[i] = nil
-					end
-					if replayDamage[i] ~= nil then
-						replayDamage[i]:Hide()
-						replayDamage[i] = nil
-					end
-					if replayFont[i] ~= nil then
-						replayFont[i]:Hide()
-						replayFont[i] = nil
-					end
-					if replayFailTexture[i] ~= nil then
-						replayFailTexture[i]:Hide()
-						replayFailTexture[i] = nil
-					end
-					if replayUpperTexture[i] ~= nil then
-						replayUpperTexture[i]:Hide()
-						replayUpperTexture[i] = nil
-					end
-					if replayUpperFailTexture[i] ~= nil then
-						replayUpperFailTexture[i]:Hide()
-						replayUpperFailTexture[i] = nil
-					end
-				else
-					break
-				end
-			end
+			SpellReplay_ClearActiveIcons()
 			replaySavedSettings[16] = 1
 			SettingsCropTexButton:SetChecked(true)
 			replaySavedSettings[17] = 100
@@ -1849,18 +1856,23 @@ end
 
 --
 
+-- The player's name and class do not change during a session, so combat log lines compare against copies.
+local playerName = UnitName("player")
+local playerClass = select(2, UnitClass("player"))
+local clientMajorAbove2 = tonumber(strsub((GetBuildInfo()), 1, 1)) > 2
+
 local total = 0
 local AuraDelayFrame = CreateFrame("Frame")
 local function AuraDelay(self, elapsed)
 	total = total + elapsed
 	for i=1,40 do
-		if select(1, UnitBuff("player", i)) ~= nil then
-			local spellName, _, spellIcon = UnitBuff("player", i)
-			if spellName == spellTable[table.maxn(spellTable)] then
-				if table.maxn(spellTable) <= 1 then
+		local spellName, _, spellIcon = UnitBuff("player", i)
+		if spellName ~= nil then
+			if spellName == spellTable[spellTableMax] then
+				if spellTableMax <= 1 then
 					replayTexture[0]:SetTexture(spellIcon)
 				else
-					replayTexture[table.maxn(spellTable)-1]:SetTexture(spellIcon)
+					replayTexture[spellTableMax-1]:SetTexture(spellIcon)
 				end
 				total = 0
 				AuraDelayFrame:SetScript("OnUpdate", nil)
@@ -1879,7 +1891,12 @@ end
 
 
 ReplayFrame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-ReplayFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
+-- Only the player's casts are used; filtering by unit here skips every raid member's and nameplate's cast.
+if ReplayFrame.RegisterUnitEvent then
+	ReplayFrame:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
+else
+	ReplayFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
+end
 ReplayFrame:RegisterEvent("PLAYER_LOGIN")
 ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 	if event == "PLAYER_LOGIN" then
@@ -1916,6 +1933,8 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 		end
 
 		systemFont = s[25]
+		playerName = UnitName("player")
+		playerClass = select(2, UnitClass("player"))
 		self:SetScale(s[14])
 		if s[11] ~= 1 then
 			self:Hide()
@@ -1930,11 +1949,13 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 
 
 
-	if event == "UNIT_SPELLCAST_SUCCEEDED" and select(1,...) == "player" and GetSpellInfo(select(3,...)) ~= "Attack" and GetSpellInfo(select(3,...)) ~= "Throw" and GetSpellInfo(select(3,...)) ~= "Shoot" and GetSpellInfo(select(3,...)) ~= "Auto Shot" and GetSpellInfo(select(3,...)) ~= "Combat Swap (DND)" then
-		local spellName = GetSpellInfo(select(3,...))
-		local spellRank = SpellReplay_GetSpellSubtext(select(3,...))
-		if table.maxn(spellTable) == 0 then
-			replayTexture[0] = ReplayFrame:CreateTexture(nil, "ARTWORK")
+	local unit, _, castSpellID = ...
+	local castSpellName = event == "UNIT_SPELLCAST_SUCCEEDED" and unit == "player" and GetSpellInfo(castSpellID)
+	if event == "UNIT_SPELLCAST_SUCCEEDED" and unit == "player" and castSpellName ~= "Attack" and castSpellName ~= "Throw" and castSpellName ~= "Shoot" and castSpellName ~= "Auto Shot" and castSpellName ~= "Combat Swap (DND)" then
+		local spellName = castSpellName
+		local spellRank = SpellReplay_GetSpellSubtext(castSpellID)
+		if spellTableMax == 0 then
+			replayTexture[0] = NewIconTexture(0)
 			replayTexture[0]:SetPoint("TOPLEFT", 0, 0)
 			replayTexture[0]:Hide()
 			replayTexture[0]:SetWidth(40)
@@ -1945,9 +1966,9 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 			spellTable[1] = spellName
 			timestampTable[1] = GetTime()
 			spellTableMax = 1
-		elseif spellName ~= spellTable[table.maxn(spellTable)] or spellName == spellTable[table.maxn(spellTable)] and GetTime() - timestampTable[table.maxn(timestampTable)] > 0.5 then
-			local i = table.maxn(spellTable)
-			replayTexture[i] = ReplayFrame:CreateTexture(nil)
+		elseif spellName ~= spellTable[spellTableMax] or spellName == spellTable[spellTableMax] and GetTime() - timestampTable[spellTableMax] > 0.5 then
+			local i = spellTableMax
+			replayTexture[i] = NewIconTexture(i)
 			if replaySavedSettings[15] == 1 then
 				if replayTexture[i-1] == nil or select(4, replayTexture[i-1]:GetPoint()) > 40 then
 					replayTexture[i]:SetPoint("TOPLEFT", 0, 0)
@@ -1971,9 +1992,9 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 			timestampTable[i+1] = GetTime()
 			spellTableMax = i + 1
 		end
-		if table.maxn(spellTable) > 0 and replayTexture[table.maxn(spellTable) - 1]:GetTexture() == nil then
-			local i = table.maxn(spellTable) - 1
-			spellID = select(3,...)
+		if spellTableMax > 0 and replayTexture[spellTableMax - 1]:GetTexture() == nil then
+			local i = spellTableMax - 1
+			local spellID = castSpellID
 			if spellName == GetSpellInfo(42292) then -- PvP trinket
 				if UnitFactionGroup("player") == "Alliance" then
 					replayTexture[i]:SetTexture("Interface\\Icons\\INV_Jewelry_TrinketPVP_01")
@@ -2008,11 +2029,12 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 				AuraDelayFrame:SetScript("OnUpdate", AuraDelay)
 			end
 		end
-		local i = table.maxn(spellTable) - 1
+		local i = spellTableMax - 1
 		if spellRank ~= nil and strfind(spellRank, "(%d+)") and replayTexture[i]:GetTexture() ~= nil and replayTexture[i]:GetTexture() ~= select(3, GetSpellInfo(5940)) then
 			local _, _, spellRankNumber = strfind(spellRank, "(%d+)")
-			if (replaySavedSettings[31] == 2 and spellRankNumber == "1") or replaySavedSettings[31] == 1 then
-				replayRank[i] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+			-- a repeat within 0.5 s shares the icon, which already has its label
+			if ((replaySavedSettings[31] == 2 and spellRankNumber == "1") or replaySavedSettings[31] == 1) and replayRank[i] == nil then
+				replayRank[i] = NewLabel()
 				replayRank[i]:SetPoint("CENTER", replayTexture[i], 0, 28)
 				replayRank[i]:SetFont(LibSharedMedia:Fetch("font", systemFont), 9)
 				replayRank[i]:SetJustifyH("CENTER")
@@ -2028,19 +2050,27 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 		-- arg12: spellID or misstype
 		-- arg13: spellname
 		local _, eventType, _, sourceGUID, spellCaster, _, _, _, destName, _, _, arg12, arg13, arg14, arg15, arg16, arg17, arg18, arg19, arg20, arg21, arg22, arg23
-		if type(_G.CombatLogGetCurrentEventInfo) == "function" then
-			_, eventType, _, sourceGUID, spellCaster, _, _, _, destName, _, _, arg12, arg13, arg14, arg15, arg16, arg17, arg18, arg19, arg20, arg21, arg22, arg23 = _G.CombatLogGetCurrentEventInfo()
+		if CombatLogGetCurrentEventInfo then
+			_, eventType, _, sourceGUID, spellCaster, _, _, _, destName, _, _, arg12, arg13, arg14, arg15, arg16, arg17, arg18, arg19, arg20, arg21, arg22, arg23 = CombatLogGetCurrentEventInfo()
 		else
 			_, eventType, _, sourceGUID, spellCaster, _, _, _, destName, _, _, arg12, arg13, arg14, arg15, arg16, arg17, arg18, arg19, arg20, arg21, arg22, arg23 = ...
 		end
-		spellID = arg12
-		if sourceGUID == UnitGUID("pet") and replaySavedSettings[36] == 1 or eventType == "SPELL_AURA_APPLIED" and arg13 == "Seduction" and UnitChannelInfo("pet") and strfind(select(4, UnitChannelInfo("pet")), "Spell_Shadow_MindSteal") then -- pet spells
-			if (eventType == "SPELL_DAMAGE" or eventType == "SPELL_MISSED") and select(2, UnitClass("player")) == "MAGE" or eventType == "SPELL_CAST_SUCCESS" and select(2, UnitClass("player")) ~= "MAGE" or eventType == "SPELL_AURA_APPLIED" and arg13 == "Seduction" and sourceGUID == "0x0000000000000000" then
+		local petGUID = UnitGUID("pet")
+		-- In a group most lines are other players' and change nothing here. Of the checks below, only the
+		-- Shiv poison one reads lines from any source, and only within 0.03 s of the newest icon.
+		if spellCaster ~= playerName and destName ~= playerName and sourceGUID ~= petGUID
+			and not (eventType == "SPELL_AURA_APPLIED" and arg13 == "Seduction")
+			and (spellTableMax == 0 or GetTime() - timestampTable[spellTableMax] >= 0.03) then
+			return
+		end
+		local spellID = arg12
+		if sourceGUID == petGUID and replaySavedSettings[36] == 1 or eventType == "SPELL_AURA_APPLIED" and arg13 == "Seduction" and UnitChannelInfo("pet") and strfind(select(4, UnitChannelInfo("pet")), "Spell_Shadow_MindSteal") then -- pet spells
+			if (eventType == "SPELL_DAMAGE" or eventType == "SPELL_MISSED") and playerClass == "MAGE" or eventType == "SPELL_CAST_SUCCESS" and playerClass ~= "MAGE" or eventType == "SPELL_AURA_APPLIED" and arg13 == "Seduction" and sourceGUID == "0x0000000000000000" then
 				spellID = arg12
 				local spellName = GetSpellInfo(spellID)
-				local i = table.maxn(spellTable)
-				if table.maxn(spellTable) == 0 then
-					replayTexture[0] = ReplayFrame:CreateTexture(nil, "ARTWORK")
+				local i = spellTableMax
+				if spellTableMax == 0 then
+					replayTexture[0] = NewIconTexture(0)
 					replayTexture[0]:SetPoint("TOPLEFT", 0, 0)
 					replayTexture[0]:Hide()
 					replayTexture[0]:SetWidth(40)
@@ -2048,7 +2078,7 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					if replaySavedSettings[16] == 1 then
 						replayTexture[0]:SetTexCoord(0.06, 0.94, 0.06, 0.94)
 					end
-					replayRank[0] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+					replayRank[0] = NewLabel()
 					replayRank[0]:SetPoint("CENTER", replayTexture[0], 0, 28)
 					replayRank[0]:SetFont(LibSharedMedia:Fetch("font", systemFont), 9)
 					replayRank[0]:SetJustifyH("CENTER")
@@ -2060,8 +2090,8 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					spellTable[1] = spellName
 					timestampTable[1] = GetTime()
 					spellTableMax = 1
-				elseif spellName ~= spellTable[table.maxn(spellTable)] or spellName == spellTable[table.maxn(spellTable)] and GetTime() - timestampTable[table.maxn(timestampTable)] > 0.5 then
-					replayTexture[i] = ReplayFrame:CreateTexture(nil)
+				elseif spellName ~= spellTable[spellTableMax] or spellName == spellTable[spellTableMax] and GetTime() - timestampTable[spellTableMax] > 0.5 then
+					replayTexture[i] = NewIconTexture(i)
 					if replaySavedSettings[15] == 1 then
 						if replayTexture[i-1] == nil or select(4, replayTexture[i-1]:GetPoint()) > 40 then
 							replayTexture[i]:SetPoint("TOPLEFT", 0, 0)
@@ -2081,7 +2111,7 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					if replaySavedSettings[16] == 1 then
 						replayTexture[i]:SetTexCoord(0.06, 0.94, 0.06, 0.94)
 					end
-					replayRank[i] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+					replayRank[i] = NewLabel()
 					replayRank[i]:SetPoint("CENTER", replayTexture[i], 0, 28)
 					replayRank[i]:SetFont(LibSharedMedia:Fetch("font", systemFont), 9)
 					replayRank[i]:SetJustifyH("CENTER")
@@ -2094,17 +2124,17 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					timestampTable[i+1] = GetTime()
 					spellTableMax = i + 1
 				end
-				local i = table.maxn(spellTable) - 1
+				local i = spellTableMax - 1
 				if eventType == "SPELL_DAMAGE" and replaySavedSettings[33] ~= 0 then
-					for i=table.maxn(spellTable),0,-1 do
+					for i=spellTableMax,oldestIcon+1,-1 do
 						if arg13 == spellTable[i] and replayTexture[i-1] ~= nil and replayDamage[i-1] == nil and replayFont[i-1] == nil then
-							replayDamage[i-1] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+							replayDamage[i-1] = NewLabel()
 							replayDamage[i-1]:SetPoint("CENTER", replayTexture[i-1], 0, -25)
 							replayDamage[i-1]:SetJustifyH("CENTER")
 							if replaySavedSettings[15] == 1 and select(4, replayTexture[i-1]:GetPoint()) < 0 or replaySavedSettings[15] == 2 and select(4, replayTexture[i-1]:GetPoint()) > 0 then
 								replayDamage[i-1]:Hide()
 							end
-							if tonumber(strsub(select(1,GetBuildInfo()), 1, 1)) > 2 and arg18 == 1 or tonumber(strsub(select(1,GetBuildInfo()), 1, 1)) <= 2 and arg17 == 1 then
+							if clientMajorAbove2 and arg18 == 1 or not clientMajorAbove2 and arg17 == 1 then
 								replayDamage[i-1]:SetPoint("CENTER", replayTexture[i-1], 0, -26)
 								replayDamage[i-1]:SetFont(LibSharedMedia:Fetch("font", systemFont), 12)
 								replayDamage[i-1]:SetText("|cffffff00"..arg15)
@@ -2117,14 +2147,14 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					end
 				elseif eventType == "SPELL_MISSED" and arg15 ~= "ABSORB" then
 					if replaySavedSettings[21] == 1 then
-						for i=table.maxn(spellTable),0,-1 do
+						for i=spellTableMax,oldestIcon+1,-1 do
 							if replayTexture[i-1] ~= nil and select(3, GetSpellInfo(spellID)) == replayTexture[i-1]:GetTexture() and replayDamage[i-1] == nil and replayFont[i-1] == nil then
-								replayFailTexture[i-1] = ReplayFrame:CreateTexture(nil, "OVERLAY")
+								replayFailTexture[i-1] = NewOverlayTexture()
 								replayFailTexture[i-1]:SetPoint("CENTER", replayTexture[i-1])
 								replayFailTexture[i-1]:SetWidth(35)
 								replayFailTexture[i-1]:SetHeight(35)
 								replayFailTexture[i-1]:SetTexture("Interface\\AddOns\\SpellReplay\\RedCross")
-								replayFont[i-1] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+								replayFont[i-1] = NewLabel()
 								replayFont[i-1]:SetPoint("CENTER", replayTexture[i-1], 0, -26)
 								replayFont[i-1]:SetFont(LibSharedMedia:Fetch("font", systemFont), 8)
 								replayFont[i-1]:SetJustifyH("CENTER")
@@ -2150,11 +2180,11 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					end
 				end
 			end
-			if (eventType == "SPELL_DAMAGE" or eventType == "SPELL_MISSED") and select(2, UnitClass("player")) ~= "MAGE" then
+			if (eventType == "SPELL_DAMAGE" or eventType == "SPELL_MISSED") and playerClass ~= "MAGE" then
 				local spellName = GetSpellInfo(spellID)
-				local i = table.maxn(spellTable)
-				if table.maxn(spellTable) == 0 then
-					replayTexture[0] = ReplayFrame:CreateTexture(nil, "ARTWORK")
+				local i = spellTableMax
+				if spellTableMax == 0 then
+					replayTexture[0] = NewIconTexture(0)
 					replayTexture[0]:SetPoint("TOPLEFT", 0, 0)
 					replayTexture[0]:Hide()
 					replayTexture[0]:SetWidth(40)
@@ -2162,7 +2192,7 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					if replaySavedSettings[16] == 1 then
 						replayTexture[0]:SetTexCoord(0.06, 0.94, 0.06, 0.94)
 					end
-					replayRank[0] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+					replayRank[0] = NewLabel()
 					replayRank[0]:SetPoint("CENTER", replayTexture[0], 0, 28)
 					replayRank[0]:SetFont(LibSharedMedia:Fetch("font", systemFont), 9)
 					replayRank[0]:SetJustifyH("CENTER")
@@ -2175,12 +2205,12 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					timestampTable[1] = GetTime()
 					spellTableMax = 1
 				else
-					for i=table.maxn(spellTable),0,-1 do
+					for i=spellTableMax,0,-1 do
 						if replayTexture[i-1] ~= nil and select(3, GetSpellInfo(spellID)) == replayTexture[i-1]:GetTexture() and (GetTime() - timestampTable[i] < 1 or strfind(arg13, "Effect") and GetTime() - timestampTable[i] < 1.5) then
 							break
 						elseif replayTexture[i-1] == nil then
-							local i = table.maxn(spellTable)
-							replayTexture[i] = ReplayFrame:CreateTexture(nil)
+							local i = spellTableMax
+							replayTexture[i] = NewIconTexture(i)
 							if replaySavedSettings[15] == 1 then
 								if replayTexture[i-1] == nil or select(4, replayTexture[i-1]:GetPoint()) > 40 then
 									replayTexture[i]:SetPoint("TOPLEFT", 0, 0)
@@ -2200,7 +2230,7 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 							if replaySavedSettings[16] == 1 then
 								replayTexture[i]:SetTexCoord(0.06, 0.94, 0.06, 0.94)
 							end
-							replayRank[i] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+							replayRank[i] = NewLabel()
 							replayRank[i]:SetPoint("CENTER", replayTexture[i], 0, 28)
 							replayRank[i]:SetFont(LibSharedMedia:Fetch("font", systemFont), 9)
 							replayRank[i]:SetJustifyH("CENTER")
@@ -2217,15 +2247,15 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					end
 				end
 				if eventType == "SPELL_DAMAGE" and replaySavedSettings[33] ~= 0 then
-					for i=table.maxn(spellTable),0,-1 do
+					for i=spellTableMax,oldestIcon+1,-1 do
 						if arg13 == spellTable[i] and replayTexture[i-1] ~= nil and replayDamage[i-1] == nil and replayFont[i-1] == nil then
-							replayDamage[i-1] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+							replayDamage[i-1] = NewLabel()
 							replayDamage[i-1]:SetPoint("CENTER", replayTexture[i-1], 0, -25)
 							replayDamage[i-1]:SetJustifyH("CENTER")
 							if replaySavedSettings[15] == 1 and select(4, replayTexture[i-1]:GetPoint()) < 0 or replaySavedSettings[15] == 2 and select(4, replayTexture[i-1]:GetPoint()) > 0 then
 								replayDamage[i-1]:Hide()
 							end
-							if tonumber(strsub(select(1,GetBuildInfo()), 1, 1)) > 2 and arg18 == 1 or tonumber(strsub(select(1,GetBuildInfo()), 1, 1)) <= 2 and arg17 == 1 then
+							if clientMajorAbove2 and arg18 == 1 or not clientMajorAbove2 and arg17 == 1 then
 								replayDamage[i-1]:SetPoint("CENTER", replayTexture[i-1], 0, -26)
 								replayDamage[i-1]:SetFont(LibSharedMedia:Fetch("font", systemFont), 12)
 								replayDamage[i-1]:SetText("|cffffff00"..arg12)
@@ -2238,14 +2268,14 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					end
 				elseif eventType == "SPELL_MISSED" and arg15 ~= "ABSORB" then
 					if replaySavedSettings[21] == 1 then
-						for i=table.maxn(spellTable),0,-1 do
+						for i=spellTableMax,oldestIcon+1,-1 do
 							if replayTexture[i-1] ~= nil and select(3, GetSpellInfo(spellID)) == replayTexture[i-1]:GetTexture() and replayDamage[i-1] == nil and replayFont[i-1] == nil then
-								replayFailTexture[i-1] = ReplayFrame:CreateTexture(nil, "OVERLAY")
+								replayFailTexture[i-1] = NewOverlayTexture()
 								replayFailTexture[i-1]:SetPoint("CENTER", replayTexture[i-1])
 								replayFailTexture[i-1]:SetWidth(35)
 								replayFailTexture[i-1]:SetHeight(35)
 								replayFailTexture[i-1]:SetTexture("Interface\\AddOns\\SpellReplay\\RedCross")
-								replayFont[i-1] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+								replayFont[i-1] = NewLabel()
 								replayFont[i-1]:SetPoint("CENTER", replayTexture[i-1], 0, -26)
 								replayFont[i-1]:SetFont(LibSharedMedia:Fetch("font", systemFont), 8)
 								replayFont[i-1]:SetJustifyH("CENTER")
@@ -2272,16 +2302,16 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 				end
 			end
 		end
-		if spellCaster == UnitName("player") and (((eventType == "RANGE_DAMAGE" or eventType == "RANGE_MISSED") and (replaySavedSettings[32] == 2 or replaySavedSettings[32] == 3)) or ((eventType == "SWING_DAMAGE" or eventType == "SWING_MISSED") and (replaySavedSettings[32] == 1 or replaySavedSettings[32] == 3))) then -- ranged/melee autos
+		if spellCaster == playerName and (((eventType == "RANGE_DAMAGE" or eventType == "RANGE_MISSED") and (replaySavedSettings[32] == 2 or replaySavedSettings[32] == 3)) or ((eventType == "SWING_DAMAGE" or eventType == "SWING_MISSED") and (replaySavedSettings[32] == 1 or replaySavedSettings[32] == 3))) then -- ranged/melee autos
 			local spellName = ""
 			if eventType == "RANGE_DAMAGE" or eventType == "RANGE_MISSED" then
 				spellName = GetItemInfo(GetInventoryItemLink("player", 18))
 			else
 				spellName = GetItemInfo(GetInventoryItemLink("player", 16))
 			end
-			local i = table.maxn(spellTable)
-			if table.maxn(spellTable) == 0 then
-				replayTexture[0] = ReplayFrame:CreateTexture(nil, "ARTWORK")
+			local i = spellTableMax
+			if spellTableMax == 0 then
+				replayTexture[0] = NewIconTexture(0)
 				replayTexture[0]:SetPoint("TOPLEFT", 0, 0)
 				replayTexture[0]:SetWidth(40)
 				replayTexture[0]:SetHeight(40)
@@ -2291,8 +2321,8 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 				spellTable[1] = spellName
 				timestampTable[1] = GetTime()
 				spellTableMax = 1
-			elseif spellName ~= spellTable[table.maxn(spellTable)] or spellName == spellTable[table.maxn(spellTable)] then
-				replayTexture[i] = ReplayFrame:CreateTexture(nil)
+			elseif spellName ~= spellTable[spellTableMax] or spellName == spellTable[spellTableMax] then
+				replayTexture[i] = NewIconTexture(i)
 				if replaySavedSettings[15] == 1 then
 					if replayTexture[i-1] == nil or select(4, replayTexture[i-1]:GetPoint()) > 40 then
 						replayTexture[i]:SetPoint("TOPLEFT", 0, 0)
@@ -2320,9 +2350,9 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 			end
 			if replayTexture[i] ~= nil then
 				if eventType == "SWING_DAMAGE" or eventType == "SWING_MISSED" then
-					if select(2, UnitClass("player")) == "DRUID" and GetShapeshiftForm() == 3 then
+					if playerClass == "DRUID" and GetShapeshiftForm() == 3 then
 						replayTexture[i]:SetTexture("Interface\\Icons\\Ability_Druid_CatFormAttack")
-					elseif select(2, UnitClass("player")) == "DRUID" and GetShapeshiftForm() == 1 then
+					elseif playerClass == "DRUID" and GetShapeshiftForm() == 1 then
 						replayTexture[i]:SetTexture("Interface\\Icons\\Ability_Druid_Swipe")
 					else
 						replayTexture[i]:SetTexture(select(10, GetItemInfo(GetInventoryItemLink("player", 16))))
@@ -2332,12 +2362,12 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 				end
 			end
 			if (eventType == "RANGE_MISSED" or eventType == "SWING_MISSED") and replaySavedSettings[21] == 1 and replaySavedSettings[22] == 1 and replayTexture[i] ~= nil then -- damages/misses on ranged/melee white hits
-				replayFailTexture[i] = ReplayFrame:CreateTexture(nil, "OVERLAY")
+				replayFailTexture[i] = NewOverlayTexture()
 				replayFailTexture[i]:SetPoint("CENTER", replayTexture[i])
 				replayFailTexture[i]:SetWidth(35)
 				replayFailTexture[i]:SetHeight(35)
 				replayFailTexture[i]:SetTexture("Interface\\AddOns\\SpellReplay\\RedCross")
-				replayFont[i] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+				replayFont[i] = NewLabel()
 				replayFont[i]:SetPoint("CENTER", replayTexture[i], 0, -26)
 				replayFont[i]:SetFont(LibSharedMedia:Fetch("font", systemFont), 8)
 				replayFont[i]:SetJustifyH("CENTER")
@@ -2351,13 +2381,13 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					replayFont[i]:SetText("|cffffa500"..arg15)
 				end
 			elseif eventType == "SWING_DAMAGE" and arg15 ~= nil and replayDamage[i] == nil and replayTexture[i] ~= nil and replaySavedSettings[33] ~= 0 then
-				replayDamage[i] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+				replayDamage[i] = NewLabel()
 				replayDamage[i]:SetPoint("CENTER", replayTexture[i], 0, -25)
 				replayDamage[i]:SetJustifyH("CENTER")
 				if replaySavedSettings[15] == 1 and select(4, replayTexture[i]:GetPoint()) < 0 or replaySavedSettings[15] == 2 and select(4, replayTexture[i]:GetPoint()) > 0 then
 					replayDamage[i]:Hide()
 				end
-				if tonumber(strsub(select(1,GetBuildInfo()), 1, 1)) > 2 and arg15 == 1 or tonumber(strsub(select(1,GetBuildInfo()), 1, 1)) <= 2 and arg14 == 1 then
+				if clientMajorAbove2 and arg15 == 1 or not clientMajorAbove2 and arg14 == 1 then
 					replayDamage[i]:SetPoint("CENTER", replayTexture[i], 0, -26)
 					replayDamage[i]:SetFont(LibSharedMedia:Fetch("font", systemFont), 12)
 					replayDamage[i]:SetText("|cffffffff"..arg15)
@@ -2366,14 +2396,14 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					replayDamage[i]:SetText("|cffffffff"..arg15)
 				end
 			elseif eventType == "RANGE_DAMAGE" and arg15 ~= nil and replayDamage[i] == nil and replayTexture[i] ~= nil and replaySavedSettings[33] ~= 0 then
-				replayDamage[i] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+				replayDamage[i] = NewLabel()
 				replayDamage[i]:SetPoint("CENTER", replayTexture[i], 0, -25)
 				replayDamage[i]:SetJustifyH("CENTER")
 				if replaySavedSettings[15] == 1 and select(4, replayTexture[i]:GetPoint()) < 0 or replaySavedSettings[15] == 2 and select(4, replayTexture[i]:GetPoint()) > 0 then
 					replayDamage[i]:Hide()
 				end
-				_critical = arg21
-				if _critical == true then
+				local critical = arg21
+				if critical == true then
 					replayDamage[i]:SetPoint("CENTER", replayTexture[i], 0, -26)
 					replayDamage[i]:SetFont(LibSharedMedia:Fetch("font", systemFont), 12)
 					replayDamage[i]:SetText("|cffffffff"..arg15)
@@ -2383,14 +2413,13 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 				end
 			end
 		end
-		if spellCaster == UnitName("player") and (eventType == "SPELL_DAMAGE" and replaySavedSettings[33] ~= 0 or eventType == "SPELL_HEAL" and replaySavedSettings[34] ~= 0) and spellID ~= 16666 and spellID ~= 33778 then -- damages/heals on spells
-			_spellID = arg12
-			_spellName = arg13
-			_spellAmount = arg15
-			_spellCritical = arg21
-			for i=table.maxn(spellTable),0,-1 do
+		if spellCaster == playerName and (eventType == "SPELL_DAMAGE" and replaySavedSettings[33] ~= 0 or eventType == "SPELL_HEAL" and replaySavedSettings[34] ~= 0) and spellID ~= 16666 and spellID ~= 33778 then -- damages/heals on spells
+			local _spellName = arg13
+			local _spellAmount = arg15
+			local _spellCritical = arg21
+			for i=spellTableMax,oldestIcon+1,-1 do
 				if _spellName == spellTable[i] and replayTexture[i-1] ~= nil and replayDamage[i-1] == nil and replayFont[i-1] == nil and (_spellName ~= spellTable[i-1] or replayTexture[i-2] == nil or replayTexture[i-2] ~= nil and (replayDamage[i-2] ~= nil or replayFont[i-2] ~= nil)) then
-					replayDamage[i-1] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+					replayDamage[i-1] = NewLabel()
 					replayDamage[i-1]:SetPoint("CENTER", replayTexture[i-1], 0, -25)
 					replayDamage[i-1]:SetJustifyH("CENTER")
 					if replaySavedSettings[15] == 1 and select(4, replayTexture[i-1]:GetPoint()) < 0 or replaySavedSettings[15] == 2 and select(4, replayTexture[i-1]:GetPoint()) > 0 then
@@ -2420,10 +2449,10 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 				end
 			end
 		end
-		if eventType == "SPELL_ENERGIZE" and spellCaster == UnitName("player") and arg13 == 0 and replaySavedSettings[35] == 1 then -- mana gains
-			local i = table.maxn(spellTable)
+		if eventType == "SPELL_ENERGIZE" and spellCaster == playerName and arg13 == 0 and replaySavedSettings[35] == 1 then -- mana gains
+			local i = spellTableMax
 			if arg13 == spellTable[i] and replayDamage[i-1] == nil and replayTexture[i-1] ~= nil then
-				replayDamage[i-1] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+				replayDamage[i-1] = NewLabel()
 				replayDamage[i-1]:SetPoint("CENTER", replayTexture[i-1], 0, -25)
 				replayDamage[i-1]:SetJustifyH("CENTER")
 				replayDamage[i-1]:SetFont(LibSharedMedia:Fetch("font", systemFont), 9)
@@ -2433,10 +2462,10 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 				end
 			end
 		end
-		if arg15 == "REFLECT" and destName == UnitName("player") then -- Shield Reflect
-			for i=table.maxn(spellTable),0,-1 do
+		if arg15 == "REFLECT" and destName == playerName then -- Shield Reflect
+			for i=spellTableMax,oldestIcon,-1 do
 				if replayTexture[i] ~= nil and replayUpperTexture[i] == nil and select(3, GetSpellInfo(23920)) == replayTexture[i]:GetTexture() then
-					replayUpperTexture[i] = ReplayFrame:CreateTexture(nil)
+					replayUpperTexture[i] = NewArtworkTexture()
 					replayUpperTexture[i]:SetPoint("CENTER", replayTexture[i], 0, 35)
 					replayUpperTexture[i]:SetWidth(25)
 					replayUpperTexture[i]:SetHeight(25)
@@ -2448,14 +2477,16 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 				end
 			end
 		end
-		if arg15 == "RESIST" and destName == UnitName("player") then -- Cloak of Shadows first resist
+		if arg15 == "RESIST" and destName == playerName then -- Cloak of Shadows first resist
 			for i=1,40 do
-				if select(1, UnitBuff("player", i)) ~= nil then
-					local spellName = UnitBuff("player", i)
+				local spellName = UnitBuff("player", i)
+				if spellName == nil then
+					break
+				else
 					if spellName == "Cloak of Shadows" then
-						for i=table.maxn(spellTable),0,-1 do
+						for i=spellTableMax,oldestIcon,-1 do
 							if replayTexture[i] ~= nil and replayUpperTexture[i] == nil and select(3, GetSpellInfo("Cloak of Shadows")) == replayTexture[i]:GetTexture() then
-								replayUpperTexture[i] = ReplayFrame:CreateTexture(nil)
+								replayUpperTexture[i] = NewArtworkTexture()
 								replayUpperTexture[i]:SetPoint("CENTER", replayTexture[i], 0, 35)
 								replayUpperTexture[i]:SetWidth(25)
 								replayUpperTexture[i]:SetHeight(25)
@@ -2470,16 +2501,16 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 				end
 			end
 		end
-		if arg13 ~= nil and strfind(tostring(arg13), "Poison") then -- Poisons applied by Shiv
-			i = table.maxn(spellTable) - 1
-			if replayTexture[i] ~= nil and replayUpperTexture[i] == nil and select(3, GetSpellInfo(5940)) == replayTexture[i]:GetTexture() and GetTime() - timestampTable[table.maxn(timestampTable)] < 0.03 then
+		if type(arg13) == "string" and strfind(arg13, "Poison", 1, true) then -- Poisons applied by Shiv
+			local i = spellTableMax - 1
+			if replayTexture[i] ~= nil and replayUpperTexture[i] == nil and select(3, GetSpellInfo(5940)) == replayTexture[i]:GetTexture() and GetTime() - timestampTable[spellTableMax] < 0.03 then
 				if eventType == "SPELL_MISSED" and arg12 ~= "ABSORB" then
-					replayUpperTexture[i] = ReplayFrame:CreateTexture(nil)
+					replayUpperTexture[i] = NewArtworkTexture()
 					replayUpperTexture[i]:SetPoint("CENTER", replayTexture[i], 0, 35)
 					replayUpperTexture[i]:SetWidth(25)
 					replayUpperTexture[i]:SetHeight(25)
 					replayUpperTexture[i]:SetTexture(select(3, GetSpellInfo(arg12)))
-					replayUpperFailTexture[i] = ReplayFrame:CreateTexture(nil, "OVERLAY")
+					replayUpperFailTexture[i] = NewOverlayTexture()
 					replayUpperFailTexture[i]:SetPoint("CENTER", replayTexture[i], 0, 35)
 					replayUpperFailTexture[i]:SetWidth(22)
 					replayUpperFailTexture[i]:SetHeight(22)
@@ -2489,7 +2520,7 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 						replayUpperFailTexture[i]:Hide()
 					end
 				else
-					replayUpperTexture[i] = ReplayFrame:CreateTexture(nil)
+					replayUpperTexture[i] = NewArtworkTexture()
 					replayUpperTexture[i]:SetPoint("CENTER", replayTexture[i], 0, 35)
 					replayUpperTexture[i]:SetWidth(25)
 					replayUpperTexture[i]:SetHeight(25)
@@ -2499,16 +2530,16 @@ ReplayFrame:SetScript("OnEvent", function(self, event, ...)
 					end
 				end
 			end
-		elseif replaySavedSettings[21] == 1 and eventType == "SPELL_MISSED" and spellCaster == UnitName("player") and arg15 ~= "ABSORB" then -- Other missed spells
+		elseif replaySavedSettings[21] == 1 and eventType == "SPELL_MISSED" and spellCaster == playerName and arg15 ~= "ABSORB" then -- Other missed spells
 			if replaySavedSettings[22] == 1 and (spellID ~= 64382 or arg15 ~= "IMMUNE" and spellID == 64382) then -- not Shattering Throw immunes (WotLK)
-				for i=table.maxn(spellTable),0,-1 do
+				for i=spellTableMax,oldestIcon,-1 do
 					if replayTexture[i] ~= nil and replayFont[i] == nil and select(3, GetSpellInfo(spellID)) == replayTexture[i]:GetTexture() and (GetTime() - timestampTable[i+1] < 1.5 or strfind(tostring(arg13), "Effect") and GetTime() - timestampTable[i+1] < 1.5) then
-						replayFailTexture[i] = ReplayFrame:CreateTexture(nil, "OVERLAY")
+						replayFailTexture[i] = NewOverlayTexture()
 						replayFailTexture[i]:SetPoint("CENTER", replayTexture[i])
 						replayFailTexture[i]:SetWidth(35)
 						replayFailTexture[i]:SetHeight(35)
 						replayFailTexture[i]:SetTexture("Interface\\AddOns\\SpellReplay\\RedCross")
-						replayFont[i] = ReplayFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+						replayFont[i] = NewLabel()
 						replayFont[i]:SetPoint("CENTER", replayTexture[i], 0, -26)
 						replayFont[i]:SetFont(LibSharedMedia:Fetch("font", systemFont), 8)
 						replayFont[i]:SetJustifyH("CENTER")
@@ -2538,104 +2569,86 @@ end)
 
 
 
-local ReplayUpdateFrame = CreateFrame("Frame")
 ReplayUpdateFrame:SetScript("OnUpdate", function(self, elapsed)
-	if spellTable ~= nil and #spellTable > 0 and replayTexture[table.maxn(spellTable)-1] ~= nil then
-		if replaySavedSettings[15] == 1 then
-			endPos = replaySavedSettings[20] * 40
-			if select(4, replayTexture[table.maxn(spellTable)-1]:GetPoint()) < 0 then
-				movSpeed = replaySavedSettings[17]
-			elseif UnitChannelInfo("player") or UnitCastingInfo("player") then
-				movSpeed = replaySavedSettings[19]
-			else
-				movSpeed = replaySavedSettings[18]
+	local top = spellTableMax - 1
+	local topTexture = replayTexture[top]
+	if topTexture == nil then
+		self:Hide()
+		return
+	end
+	local direction = replaySavedSettings[15]
+	if direction == 1 then
+		endPos = replaySavedSettings[20] * 40
+		if select(4, topTexture:GetPoint()) < 0 then
+			movSpeed = replaySavedSettings[17]
+		elseif UnitChannelInfo("player") or UnitCastingInfo("player") then
+			movSpeed = replaySavedSettings[19]
+		else
+			movSpeed = replaySavedSettings[18]
+		end
+	else
+		endPos = -replaySavedSettings[20] * 40
+		if select(4, topTexture:GetPoint()) > 0 then
+			movSpeed = -replaySavedSettings[17]
+		elseif UnitChannelInfo("player") or UnitCastingInfo("player") then
+			movSpeed = -replaySavedSettings[19]
+		else
+			movSpeed = -replaySavedSettings[18]
+		end
+	end
+	for i=top,0,-1 do
+		local texture = replayTexture[i]
+		if texture == nil then
+			break
+		end
+		local x = select(4, texture:GetPoint())
+		if not texture:IsShown() and (direction == 1 and x > 0 or direction == 2 and x < 0) then
+			texture:Show()
+			if replayRank[i] ~= nil then
+				replayRank[i]:Show()
+			end
+			if replayDamage[i] ~= nil then
+				replayDamage[i]:Show()
+			end
+			if replayFont[i] ~= nil then
+				replayFont[i]:Show()
+			end
+			if replayFailTexture[i] ~= nil then
+				replayFailTexture[i]:Show()
+			end
+			if replayUpperTexture[i] ~= nil then
+				replayUpperTexture[i]:Show()
+			end
+			if replayUpperFailTexture[i] ~= nil then
+				replayUpperFailTexture[i]:Show()
+			end
+		elseif direction == 1 and x < endPos - 20 or direction == 2 and x > endPos + 20 then
+			texture:SetPoint("TOPLEFT", x + movSpeed * elapsed, 0)
+		elseif direction == 1 and x < endPos or direction == 2 and x > endPos then
+			x = x + movSpeed * elapsed
+			texture:SetPoint("TOPLEFT", x, 0)
+			local alpha = abs(endPos - x) / 20
+			texture:SetAlpha(alpha)
+			if replayRank[i] ~= nil then
+				replayRank[i]:SetAlpha(alpha)
+			end
+			if replayDamage[i] ~= nil then
+				replayDamage[i]:SetAlpha(alpha)
+			end
+			if replayFont[i] ~= nil then
+				replayFont[i]:SetAlpha(alpha)
+			end
+			if replayFailTexture[i] ~= nil then
+				replayFailTexture[i]:SetAlpha(alpha)
+			end
+			if replayUpperTexture[i] ~= nil then
+				replayUpperTexture[i]:SetAlpha(alpha)
+			end
+			if replayUpperFailTexture[i] ~= nil then
+				replayUpperFailTexture[i]:SetAlpha(alpha)
 			end
 		else
-			endPos = -replaySavedSettings[20] * 40
-			if select(4, replayTexture[table.maxn(spellTable)-1]:GetPoint()) > 0 then
-				movSpeed = -replaySavedSettings[17]
-			elseif UnitChannelInfo("player") or UnitCastingInfo("player") then
-				movSpeed = -replaySavedSettings[19]
-			else
-				movSpeed = -replaySavedSettings[18]
-			end
-		end
-		for i=table.maxn(spellTable)-1,0,-1 do
-			if replayTexture[i] == nil then
-				break
-			else
-				if not replayTexture[i]:IsShown() and (replaySavedSettings[15] == 1 and select(4, replayTexture[i]:GetPoint()) > 0 or replaySavedSettings[15] == 2 and select(4, replayTexture[i]:GetPoint()) < 0) then
-					replayTexture[i]:Show()
-					if replayRank[i] ~= nil then
-						replayRank[i]:Show()
-					end
-					if replayDamage[i] ~= nil then
-						replayDamage[i]:Show()
-					end
-					if replayFont[i] ~= nil then
-						replayFont[i]:Show()
-					end
-					if replayFailTexture[i] ~= nil then
-						replayFailTexture[i]:Show()
-					end
-					if replayUpperTexture[i] ~= nil then
-						replayUpperTexture[i]:Show()
-					end
-					if replayUpperFailTexture[i] ~= nil then
-						replayUpperFailTexture[i]:Show()
-					end
-				elseif replaySavedSettings[15] == 1 and select(4, replayTexture[i]:GetPoint()) < endPos - 20 or replaySavedSettings[15] == 2 and select(4, replayTexture[i]:GetPoint()) > endPos + 20 then
-					replayTexture[i]:SetPoint("TOPLEFT", select(4, replayTexture[i]:GetPoint()) + movSpeed * elapsed, 0)
-				elseif replaySavedSettings[15] == 1 and select(4, replayTexture[i]:GetPoint()) < endPos or replaySavedSettings[15] == 2 and select(4, replayTexture[i]:GetPoint()) > endPos then
-					replayTexture[i]:SetPoint("TOPLEFT", select(4, replayTexture[i]:GetPoint()) + movSpeed * elapsed, 0)
-					replayTexture[i]:SetAlpha(abs(endPos - select(4, replayTexture[i]:GetPoint())) / 20)
-					if replayRank[i] ~= nil then
-						replayRank[i]:SetAlpha(abs(endPos - select(4, replayTexture[i]:GetPoint())) / 20)
-					end
-					if replayDamage[i] ~= nil then
-						replayDamage[i]:SetAlpha(abs(endPos - select(4, replayTexture[i]:GetPoint())) / 20)
-					end
-					if replayFont[i] ~= nil then
-						replayFont[i]:SetAlpha(abs(endPos - select(4, replayTexture[i]:GetPoint())) / 20)
-					end
-					if replayFailTexture[i] ~= nil then
-						replayFailTexture[i]:SetAlpha(abs(endPos - select(4, replayTexture[i]:GetPoint())) / 20)
-					end
-					if replayUpperTexture[i] ~= nil then
-						replayUpperTexture[i]:SetAlpha(abs(endPos - select(4, replayTexture[i]:GetPoint())) / 20)
-					end
-					if replayUpperFailTexture[i] ~= nil then
-						replayUpperFailTexture[i]:SetAlpha(abs(endPos - select(4, replayTexture[i]:GetPoint())) / 20)
-					end
-				elseif replayTexture[i] ~= nil then
-					replayTexture[i]:Hide()
-					replayTexture[i] = nil
-					if replayRank[i] ~= nil then
-						replayRank[i]:Hide()
-						replayRank[i] = nil
-					end
-					if replayDamage[i] ~= nil then
-						replayDamage[i]:Hide()
-						replayDamage[i] = nil
-					end
-					if replayFont[i] ~= nil then
-						replayFont[i]:Hide()
-						replayFont[i] = nil
-					end
-					if replayFailTexture[i] ~= nil then
-						replayFailTexture[i]:Hide()
-						replayFailTexture[i] = nil
-					end
-					if replayUpperTexture[i] ~= nil then
-						replayUpperTexture[i]:Hide()
-						replayUpperTexture[i] = nil
-					end
-					if replayUpperFailTexture[i] ~= nil then
-						replayUpperFailTexture[i]:Hide()
-						replayUpperFailTexture[i] = nil
-					end
-				end
-			end
+			ReleaseIcon(i)
 		end
 	end
 end)
